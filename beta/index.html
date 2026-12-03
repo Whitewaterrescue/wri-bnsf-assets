@@ -70,7 +70,7 @@
   .row .due{margin-left:auto;text-align:right;font-size:11px;color:var(--text-dim);flex:none}
   .badge{display:inline-block;padding:1px 7px;border-radius:9px;font-size:10.5px;font-weight:700}
   #mapDiv{width:100%;height:100%}
-  #detail{position:absolute;top:0;right:0;width:380px;max-width:100%;height:100%;background:var(--surface);border-left:1px solid var(--border);overflow-y:auto;transform:translateX(105%);transition:transform .2s;z-index:40}
+  #detail{position:absolute;top:48px;right:0;width:380px;max-width:100%;height:calc(100% - 48px);background:var(--surface);border-left:1px solid var(--border);overflow-y:auto;transform:translateX(105%);transition:transform .2s;z-index:40}
   #detail.open{transform:none}
   #detail .hd{position:sticky;top:0;background:var(--surface);padding:12px;border-bottom:1px solid var(--border);display:flex;gap:8px;align-items:flex-start}
   #detail h2{font-size:16px;line-height:1.25}
@@ -2881,7 +2881,7 @@ async function renderGuide(x){
         onclick="launchResolve()">Record a fix visit (${itemIssues.length} item${itemIssues.length>1?"s":""}) &#8594;</button></div>`;
     if (issuesList.some(i => i.source_type !== "audit"))
       html += `<div class="cd" style="margin-top:8px">Reported issues close from the asset page:
-        <b>Notes &amp; what to bring</b> → Resolve.</div>`;
+        <b>Notes &amp; what to bring</b> → Resolve. Critical ones → <b>Sign off as fixed</b>, then a BNSF manager confirms.</div>`;
     if (crit.some(i => /\[maint /.test(i.issue_desc)))
       html += `<div class="cd" style="margin-top:8px">Equipment failures clear when that
         unit's maintenance form is re-run with every task passing.</div>`;
@@ -6025,6 +6025,7 @@ function applyViewMode(m){
       $("detail").classList.remove("open"); selected = null;   // asset left the visible set
     }
     $("adminRow").style.display = "none";
+    if (selected) select(selected, false);   // redraw the open card without admin tools
   } else if (selected) select(selected, false);
   renderList(currentListItems());
 }
