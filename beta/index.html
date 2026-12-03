@@ -487,7 +487,7 @@ const TYPE_LABEL = {
   dot_inspection:"DOT Annual", dot_annual:"DOT Annual",
   bit_inspection:"BIT Annual", bit_annual:"BIT Annual",
   audit_inventory:"Inventory Audit", audit_resolution:"Fix Visit", hpp_maint:"Power Pack (HPP) Maint",
-  asset_detail_check:"Trailer Details Check", tire_replacement:"Tire Replacement",
+  asset_detail_check:"Trailer Details Check", gps_tracker_check:"GPS Tracker Check", tire_replacement:"Tire Replacement",
   generator_maint:"Generator Maint", fire_pump_maint:"Fire Pump Maint",
   compressor_maint:"Compressor Maint", equip_id_verify:"Equipment ID Check",
   ics_trailer_maint:"ICS Trailer Maint", hyd_reel_trailer_maint:"Hydraulic Reel Trailer Maint",
@@ -2787,7 +2787,7 @@ async function renderGuide(x){
     amKinds.length ? `(asset_equipment_id='${a.equipment_id}' AND equip_guid IS NULL)` : null,
   ].filter(Boolean).join(" OR ");
   const [audFs, issFs, mFs, binFs] = await Promise.all([
-    layers.insp.queryFeatures({where:`asset_guid='{${aguid}}' AND insp_type IN ('audit_inventory','asset_detail_check')`
+    layers.insp.queryFeatures({where:`asset_guid='{${aguid}}' AND insp_type IN ('audit_inventory','asset_detail_check','gps_tracker_check')`
         + ` AND (insp_type <> 'audit_inventory' OR app_version IN ${AUDIT_APPS})`,
       outFields:["GlobalID","insp_date","insp_result","inspector_name","insp_type"],
       orderByFields:["insp_date DESC"], num:20}),
@@ -2838,6 +2838,14 @@ async function renderGuide(x){
   html += step(!!detailsToday, "Trailer details check — confirm ID, location, plate, VIN",
     lastDetails ? `last confirmed ${fmtDate(lastDetails.insp_date)}` : "never confirmed",
     lbtn("openNativeDetails()"));
+  const gt = gpsTask(x);
+  if (gt){
+    const lastGps = insps.find(i => i.insp_type === "gps_tracker_check");
+    html += step(!!(lastGps && (lastGps.insp_date||0) >= +t0),
+      "GPS tracker — " + (gt.reset && gt.confirm ? "reset it and confirm its number" : gt.reset ? "not reporting: reset it" : "confirm the number on the unit"),
+      esc(gt.why) + (lastGps ? ` · last tracker check ${fmtDate(lastGps.insp_date)}` : ""),
+      lbtn("openGpsCheck()"));
+  }
   html += cat("Step 2 — Equipment maintenance");
   const eqSteps = x.equip.map(e => {
     const kind = maintKind(e.equip_type);
@@ -3203,6 +3211,90 @@ const CONDS = [
   ["cond_leaf_springs","Leaf Springs"],["cond_spring_hangers","Spring Hangers / U-Bolts"],
   ["cond_stone_guard","Stone Guard"],["cond_d_rings","D-Rings"],["cond_trailer_jack","Trailer Jack"],
   ["cond_interior_moisture","Interior Moisture / Condensation"]];
+
+// ---- GPS tracker task (Cody 2026-12-03): trailers whose tracker isn't reporting get a
+// magnet reset; trailers whose tracker number is in question get it read off the unit.
+// Status comes from the Geoforce sync (ops/gps_sync.py). Saved as an inspection row
+// insp_type 'gps_tracker_check' (no clock); a number read off the unit replaces ours.
+const ESN_LIKE = /^(\d-\d{6,8}|\d{15})$/;
+const trackerModel = n => /^0-/.test(n || "") ? "AT2" : /^2-/.test(n || "") ? "GT1" : /^\d{15}$/.test(n || "") ? "AT3" : "";
+const RESET_STEPS = {
+  AT2: "Hold the magnet on the tracker to switch it off. Wait 5 minutes, then take the magnet off. It should check in within 15 minutes.",
+  GT1: "Put the magnet back on the tracker to switch it off. Wait 5 minutes, then take the magnet off where the tracker can see the sky. It should check in within 24 hours.",
+  AT3: "No magnet reset on this model: call Geoforce support at 888-574-3878.",
+  "": "Find the tracker and look at its label for the model. AT2 / GT1 trackers reset with the magnet (switch off with the magnet, wait 5 minutes, take it off)."};
+function gpsTask(x){
+  const a = x.attrs, tn = String(a.gps_tracking_num || "").trim(), esn = a.gps_esn || "";
+  if (!tn && !esn) return null;                              // no tracker on record
+  const reset = (ESN_LIKE.test(tn) || !!esn) && ["not_reporting", "quiet"].includes(a.gps_status);
+  let why = reset ? (a.gps_last_report ? `no report since ${fmtDate(a.gps_last_report)}` : "has never reported") : "";
+  let confirm = false;
+  if (esn && tn && esn !== tn){ confirm = true;
+    why = (why ? why + "; " : "") + `our number ${tn}${ESN_LIKE.test(tn) ? "" : " isn't a tracker serial"}, Geoforce has ${esn} reporting from this trailer`; }
+  else if (esn && !tn){ confirm = true; why = (why ? why + "; " : "") + `no number on file, Geoforce has ${esn}`; }
+  else if (tn && !ESN_LIKE.test(tn)){ confirm = true; why = (why ? why + "; " : "") + `"${tn}" isn't a tracker serial`; }
+  return (reset || confirm) ? {reset, confirm, why, tn, esn} : null;
+}
+window.openGpsCheck = () => {
+  const x = byId[selected]; if (!x) return;
+  const a = x.attrs, gt = gpsTask(x) || {reset: false, confirm: true, why: "", tn: a.gps_tracking_num || "", esn: a.gps_esn || ""};
+  const model = trackerModel(gt.esn || gt.tn);
+  openOverlay("GPS tracker — " + a.equipment_id, {html:"", stack:true});
+  $("oBody").innerHTML = `<div class="kv" style="margin-bottom:12px">
+      <div class="k">Tracker # on file</div><div>${esc(gt.tn) || "—"}</div>
+      <div class="k">Geoforce sees</div><div>${esc(gt.esn) || "nothing from this trailer"}</div>
+      <div class="k">Last report</div><div>${a.gps_last_report ? fmtDate(a.gps_last_report) : "never"}${a.gps_status ? " (" + esc(String(a.gps_status).replace("_", " ")) + ")" : ""}</div>
+      <div class="k">Why</div><div>${esc(gt.why) || "—"}</div></div>
+    ${gt.reset ? `<div class="invcat">Reset the tracker${model ? " (" + model + ")" : ""}</div>
+      <div style="font-size:13.5px;margin-bottom:8px">${RESET_STEPS[model]}</div>
+      <select id="gcReset" class="nfin">
+        <option value="">Reset — select</option>
+        <option value="done">Reset done</option>
+        <option value="not_done">Couldn't reset (say why below)</option>
+        <option value="no_tracker">No tracker found on the trailer</option></select>` : ""}
+    <div class="invcat">Tracker number on the unit</div>
+    <input id="gcNum" type="text" class="nfin" autocomplete="off" placeholder="Serial (ESN) from the tracker's label, e.g. 0-1354749">
+    <label class="cd" style="display:flex;gap:6px;align-items:center;margin:-2px 0 8px"><input type="checkbox" id="gcNoNum"> Can't read it / no tracker found</label>
+    <textarea id="gcNotes" class="nfin" maxlength="500" placeholder="Notes (where it's mounted, what you saw)" style="min-height:60px"></textarea>
+    ${nfInput("gcWho","Inspector name",1)}
+    <button class="btn red" id="gcSubmit" style="width:100%;margin-top:8px">Submit tracker check</button>`;
+  $("gcNoNum").onchange = () => { $("gcNum").disabled = $("gcNoNum").checked; };
+  $("gcSubmit").onclick = async () => {
+    const who = $("gcWho").value.trim(), num = $("gcNum").value.trim().toUpperCase(), noNum = $("gcNoNum").checked;
+    const reset = $("gcReset") ? $("gcReset").value : "", notes = $("gcNotes").value.trim();
+    if (!who) return toast("Inspector name is required");
+    if (gt.reset && !reset) return toast("Say whether the reset was done");
+    if (reset === "not_done" && !notes) return toast("Say why it couldn't be reset");
+    if (!noNum && !num) return toast("Enter the number from the tracker, or tick 'Can't read it'");
+    if (num && !ESN_LIKE.test(num)) return toast("That doesn't look like a tracker serial (like 0-1354749 or 2-3269124)");
+    const upd = {};
+    if (num && num !== String(a.gps_tracking_num || "").trim()) upd.gps_tracking_num = num;
+    const odd = noNum || reset === "not_done" || reset === "no_tracker" || (num && gt.esn && num !== gt.esn);
+    const parts = [];
+    if (gt.reset) parts.push("Reset: " + ({done: "done", not_done: "could not reset", no_tracker: "no tracker found"}[reset]));
+    parts.push(noNum ? "Tracker number: could not read it" : `Tracker number on the unit: ${num}` +
+      (upd.gps_tracking_num ? ` (was ${a.gps_tracking_num || "blank"})` : " (matches our record)") +
+      (gt.esn && num && num !== gt.esn ? `; Geoforce reports ${gt.esn} for this trailer` : ""));
+    if (notes) parts.push(notes);
+    const ts = Math.floor(Date.now() / 1000) * 1000, b = $("gcSubmit");
+    b.disabled = true; b.innerHTML = '<span class="bspin"></span>Saving…';
+    try {
+      const steps = [];
+      if (Object.keys(upd).length)
+        steps.push({op:"update", layer:"assets", attrs: Object.assign({OBJECTID: a.OBJECTID}, upd)});
+      steps.push({op:"add", layer:"insp",
+        lookup:`asset_guid='{${String(a.GlobalID).replace(/[{}]/g,"")}}' AND insp_type='gps_tracker_check' AND ${tsWindow("insp_date", ts)}`,
+        attrs:{asset_guid: a.GlobalID, asset_equipment_id: a.equipment_id, insp_type: "gps_tracker_check",
+          insp_status: "completed", insp_result: odd ? "pass_with_issues" : "pass", insp_date: ts, inspector_name: who,
+          insp_notes: parts.join(". ").slice(0, 1000), app_version: "viewer-gps-check", source_device: "browser"}});
+      const sent = await submitJob({what: `GPS tracker check — ${a.equipment_id}`, eid: a.equipment_id, ts, steps});
+      Object.assign(a, upd);
+      toast(sent === "pending" ? PENDING_MSG : (gt.reset && reset === "done"
+        ? "Tracker check saved — the map updates once the tracker reports" : "Tracker check saved"));
+      afterSubmitToGuide();
+    } catch(e){ console.error(e); toast("Submit failed: " + (e.message||e)); b.disabled = false; b.textContent = "Submit tracker check"; }
+  };
+};
 
 // ---- native Asset Details confirm (guide step 1)
 window.openNativeDetails = () => {
