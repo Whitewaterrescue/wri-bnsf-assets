@@ -1393,6 +1393,15 @@ function select(eid, zoom){
     ["Skimmer capacity (EDRC)",a.cap_skimmer_edrc ? a.cap_skimmer_edrc + " bbl/day" : null],
     ["Storage",a.cap_storage_bbl ? Math.round(a.cap_storage_bbl * 42).toLocaleString() + " gal" : null],
     ["GPS tracker #",a.gps_tracking_num],["Holman fleet #",a.holman_no]];
+  // Geoforce GPS sync (ops/gps_sync.py): say where the map dot comes from
+  const gpsWhen = a.gps_last_report ? new Date(a.gps_last_report).toLocaleString([],
+    {month:"short", day:"numeric", year:"numeric", hour:"numeric", minute:"2-digit"}) : "";
+  const gpsWord = {reporting:"reporting", quiet:"quiet, no report in 2+ days",
+    not_reporting:"not reporting"}[a.gps_status] || "";
+  const mapPos = a.position_source === "gps"
+    ? `GPS, last reported ${esc(gpsWhen)}${gpsWord ? ` (${esc(gpsWord)})` : ""}`
+    : (a.gps_status ? `Staged location (GPS tracker ${esc(gpsWord || a.gps_status)})` : null);
+  if (mapPos) kv.splice(kv.findIndex(p => p[0] === "Warehouse"), 0, ["Map position", mapPos]);
   $("dIdent").innerHTML = kv.filter(p=>p[1]).map(p=>`<div class="k">${p[0]}</div><div>${p[1]}</div>`).join("");
   // Only offer the audits this asset's schedules actually call for (e.g. capping
   // kits get Audit Inventory but never DOT); category is the no-clock fallback
