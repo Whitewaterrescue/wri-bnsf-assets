@@ -499,6 +499,16 @@ const localISO = d => new Date(d.getTime() - d.getTimezoneOffset() * 6e4).toISOS
 // + 6 disagreed with it on the card — persona 2 + 3)
 const tireDue = x => { const c = (x.clocks || []).find(c => c.sched_type === "tire_replacement" && !c._via);
   return c ? c.due_date : (x.attrs.tire_replace_due || null); };
+// BNSF decisions (Paul Hester, 2026-12-03): problems have a fix-by window,
+// critical ones need a contractor sign-off + a BNSF manager confirm, and only a
+// manager can extend a due date (never a regulatory one).
+const ISSUE_FIX_DAYS = {critical: 60, major: 90, minor: 90};
+const REGULATORY_CLOCKS = new Set(["dot_inspection", "bit_inspection", "registration_renewal",
+  "hydro_test", "extinguisher_annual"]);
+// BNSF managers = app admins until each login carries its company / region (build step 3)
+const isManager = () => !!window.isAdmin && window.viewMode === "admin";
+const fixBy = i => (i.reported_date || 0) + (ISSUE_FIX_DAYS[i.issue_severity] || 90) * 86400000;
+const meName = () => String(window.__userName || $("who").textContent || "").slice(0, 64);
 // one deploy-ready verdict per asset (persona 3): an open critical problem
 // overrides any green due date, so the colour can't say "Current" over it
 function readyOf(x){
@@ -508,6 +518,8 @@ function readyOf(x){
   const od = (x.clocks || []).filter(c => c.sched_status === "overdue")
     .map(c => tlabel(c.sched_type) + (c._via ? " (" + c._via + ")" : ""));
   const list = arr => arr.slice(0, 2).map(esc).join("; ") + (arr.length > 2 ? ` · +${arr.length - 2} more` : "");
+  if (crit.length && x.critAwait && x.critAwait >= crit.length)
+    return {k:"no", txt:"Not ready — fixed, waiting for a BNSF manager to confirm", why: list(crit)};
   if (crit.length) return {k:"no", txt:"Not ready — critical problem open", why: list(crit)};
   if (od.length) return {k:"warn", txt:"Overdue — check before deploying", why: list(od)};
   if (major.length) return {k:"warn", txt:"Ready, with problems to fix", why: list(major)};
@@ -1372,6 +1384,15 @@ function select(eid, zoom){
           <div class="cd" style="text-align:right">${cgroups[g].length > 1 ? "next: " + tlabel(w.sched_type) + "<br>" : ""}due ${fmtDate(w.due_date)}</div></div>`;
       }).join("")
     : "<div style='color:var(--text-muted);font-size:13px'>No due dates on record</div>";
+  // due-date extensions (BNSF decision 2026-12-03): shown to everyone, made by managers only
+  const exts = x.clocks.filter(c => c.ext_reason);
+  if (exts.length) $("dClocks").insertAdjacentHTML("beforeend", exts.map(c => `<div class="cd" style="padding:2px 0">
+    &#9201; <b>${tlabel(c.sched_type)}${c._via ? " — " + esc(c._via) : ""}</b> extended to ${fmtDate(c.due_date)}
+    (was ${fmtDate(c.ext_original_due)}) by ${esc(c.ext_by || "?")}: ${esc(c.ext_reason)}</div>`).join(""));
+  if (isManager() && x.clocks.some(c => !REGULATORY_CLOCKS.has(c.sched_type)))
+    $("dClocks").insertAdjacentHTML("beforeend", `<div class="cd" style="padding:4px 0"><a href="#" id="dExtGo"
+      style="color:var(--accent);font-weight:600">Extend a due date…</a></div><div id="dExtBox"></div>`);
+  if ($("dExtGo")) $("dExtGo").onclick = ev => { ev.preventDefault(); openExtendForm(x); };
   const mgr = a.hazmat_manager, mc = REGION_CONTACT[mgr];
   const regionRow = mgr ? `<span class="dot" style="background:${REGION_COLORS[mgr]||"#666"};display:inline-block;margin-right:5px"></span>${REGION_LABEL[mgr]||mgr}` : null;
   const mgrRow = mc ? `${mgr} · <a href="tel:${mc.cell}" style="color:var(--deployed)">${mc.cell}</a> · <a href="mailto:${mc.email}" style="color:var(--deployed)">email</a>` : null;
@@ -4268,6 +4289,49 @@ window.openNativeAudit = async () => {
   } catch(e){ console.error(e); $("oBody").innerHTML = "Failed to load: " + (e.message||e); }
 };
 
+// Extend a due date (BNSF decision 2026-12-03): hazmat manager only, reason
+// required, regulatory clocks (DOT, BIT, registration, hydro test, extinguisher)
+// can't be extended. The next completed check clears the extension.
+function openExtendForm(x){
+  const box = $("dExtBox"); if (!box || box.innerHTML) return;
+  const ok = x.clocks.filter(c => !REGULATORY_CLOCKS.has(c.sched_type));
+  const iso = ms => new Date(ms).toISOString().slice(0, 10);
+  box.innerHTML = `<div class="issres" style="flex-wrap:wrap">
+    <select id="extClk" style="flex-basis:100%">${ok.map(c => `<option value="${c.OBJECTID}">${tlabel(c.sched_type)}${
+      c._via ? " — " + esc(c._via) : ""} (due ${fmtDate(c.due_date)})</option>`).join("")}</select>
+    <label class="cd">New due date <input type="date" id="extDate"></label>
+    <input type="text" id="extWhy" maxlength="255" placeholder="Reason (required)" style="flex:1">
+    <button class="btn red" id="extOk">Extend</button><button class="btn gray" id="extNo">Cancel</button>
+    <div class="cd" style="flex-basis:100%">DOT, BIT, registration, hydro test and extinguisher dates are set by regulation and can't be extended.</div></div>`;
+  const pick = () => ok.find(c => c.OBJECTID === +$("extClk").value);
+  const setMin = () => { const c = pick(); if (c && c.due_date) $("extDate").min = iso(c.due_date + 86400000); };
+  $("extClk").onchange = setMin; setMin();
+  $("extNo").onclick = () => { box.innerHTML = ""; };
+  $("extOk").onclick = async () => {
+    const c = pick(), d = $("extDate").value, why = $("extWhy").value.trim();
+    if (!c) return;
+    if (!d) return toast("Pick the new due date");
+    if (!why) return toast("Give the reason for the extension");
+    const due = new Date(d + "T12:00:00").getTime();
+    if (c.due_date && due <= c.due_date) return toast("The new date has to be after the current due date");
+    const days = (due - Date.now()) / 86400000;
+    const attrs = {OBJECTID: c.OBJECTID, due_date: due,
+      sched_status: days < 0 ? "overdue" : (days <= 90 ? "due_soon" : "current"),
+      ext_original_due: c.ext_original_due || c.due_date, ext_reason: why.slice(0, 255),
+      ext_by: meName(), ext_date: Date.now()};
+    const b = $("extOk"); b.disabled = true; b.innerHTML = '<span class="bspin"></span>Saving…';
+    try {
+      const sent = await submitJob({what: `Extend ${tlabel(c.sched_type)} — ${x.attrs.equipment_id}`,
+        eid: x.attrs.equipment_id, ts: Date.now(), steps: [{op:"update", layer:"sched", attrs}]});
+      Object.assign(c, attrs);
+      x.clocks.sort((p, q) => (SEVERITY[p.sched_status]??9) - (SEVERITY[q.sched_status]??9) || (p.due_date||9e15) - (q.due_date||9e15));
+      x.worst = x.clocks[0]; x.color = colorOf(x);
+      toast(sent === "pending" ? "Extension saved on this phone — waiting to send" : "Due date extended");
+      renderList(currentListItems()); select(x.attrs.equipment_id);
+    } catch(e){ console.error(e); toast("Couldn't extend: " + (e.message||e)); b.disabled = false; b.textContent = "Extend"; }
+  };
+}
+
 // live mirror of ops/audit_processor.py, scoped to one asset — keeps
 // criticals, notes and the audit clock honest the same day forms come in
 async function processAssetAudit(x){
@@ -4276,8 +4340,28 @@ async function processAssetAudit(x){
   const aguid = String(a.GlobalID).replace(/[{}]/g,"");
   const allIssFs = await layers.issues.queryFeatures({
     where:`asset_guid='{${aguid}}' AND source_type='audit'`,
-    outFields:["OBJECTID","issue_severity","issue_desc","issue_status","reported_date"], num:1000});
+    outFields:["OBJECTID","issue_severity","issue_desc","issue_status","reported_date","rts_signoff_date"], num:1000});
   const allIss = allIssFs.features.map(f => f.attributes);
+  // a CRITICAL problem is never closed by a form or a later audit: it is signed off
+  // and stays open until a BNSF manager confirms. Keep in sync with
+  // ops/audit_processor.py close_or_signoff.
+  const closeOrSignOff = (i, who, when, note) => {
+    if (i.issue_severity === "critical"){
+      if (i.rts_signoff_date) return null;
+      i.rts_signoff_date = when || Date.now();
+      const at = {OBJECTID: i.OBJECTID, rts_signoff_date: when || Date.now(),
+        rts_signoff_by: (String(who || "") || "(automatic)").slice(0, 64)};
+      if (note) at.resolution_notes = note.slice(0, 500);
+      return {attributes: at};
+    }
+    i.issue_status = "resolved";
+    const at = {OBJECTID: i.OBJECTID, issue_status: "resolved"};
+    if (when) at.resolved_date = when;
+    if (who != null) at.resolved_by = String(who || "").slice(0, 64);
+    if (note) at.resolution_notes = note.slice(0, 500);
+    return {attributes: at};
+  };
+  const handled = i => i.issue_status === "resolved" || !!i.rts_signoff_date;
   const tags = new Set();
   allIss.forEach(i => (i.issue_desc.match(/\[(audit|maint) [0-9a-f]{8}\]/g)||[]).forEach(t => tags.add(t)));
   const adds = [], closes = [];
@@ -4363,11 +4447,12 @@ async function processAssetAudit(x){
           Math.max(resolvedCodes[kf.attributes.item_code] || 0, rd); });
   }
   const isOpen = i => i.issue_status === "open" || i.issue_status === "in_progress";
-  allIss.filter(isOpen).forEach(i => {
+  allIss.filter(i => isOpen(i) && !handled(i)).forEach(i => {
     for (const [c, rd] of Object.entries(resolvedCodes))
       if (i.issue_desc.includes(`[item ${c}]`) && (i.reported_date || 0) <= rd){
-        closes.push({attributes:{OBJECTID:i.OBJECTID, issue_status:"resolved"}});
-        i.issue_status = "resolved"; return;
+        const cl = closeOrSignOff(i, null, rd, "Resolved on the audit resolution form");
+        if (cl) closes.push(cl);
+        return;
       }
   });
 
@@ -4381,7 +4466,7 @@ async function processAssetAudit(x){
     return n.startsWith("[CRITICAL]") || (k.shortage_qty || 0) > 0 || (k.counted_qty || 0) < (k.expected_qty || 0)
       || !["", "good", "none"].includes(String(k.item_condition || "").toLowerCase()); };
   const audList = audFs.features.map(f => f.attributes);
-  for (const i of allIss.filter(i => isOpen(i) && /\[item [^\]]+\]/.test(i.issue_desc))){
+  for (const i of allIss.filter(i => isOpen(i) && !handled(i) && /\[item [^\]]+\]/.test(i.issue_desc))){
     const code = i.issue_desc.match(/\[item ([^\]]+)\]/)[1];
     const later = audList.filter(au => (au.insp_date || 0) > (i.reported_date || 0))
       .sort((p, q) => (p.insp_date || 0) - (q.insp_date || 0));
@@ -4391,10 +4476,9 @@ async function processAssetAudit(x){
         outFields:["expected_qty","counted_qty","shortage_qty","item_condition","count_notes"], num:20}))
         .features.map(f => f.attributes);
       if (rows.length ? rows.every(k => !devRow(k)) : au.app_version === "viewer-audit-v3"){
-        closes.push({attributes:{OBJECTID:i.OBJECTID, issue_status:"resolved", resolved_date: au.insp_date,
-          resolved_by: String(au.inspector_name || "").slice(0, 64),
-          resolution_notes: `Counted OK on the ${fmtDate(au.insp_date)} audit`}});
-        i.issue_status = "resolved"; break;
+        const cl = closeOrSignOff(i, au.inspector_name || "", au.insp_date, `Counted OK on the ${fmtDate(au.insp_date)} audit`);
+        if (cl) closes.push(cl);
+        break;
       }
     }
   }
@@ -4404,8 +4488,8 @@ async function processAssetAudit(x){
   // to Resolve.) "[dot result]" ones have no item, so they only close with Resolve.
   const dotOpen = (await layers.issues.queryFeatures({
     where:`asset_guid='{${aguid}}' AND source_type='inspection' AND issue_status IN ('open','in_progress')`,
-    outFields:["OBJECTID","issue_desc","issue_status","reported_date","source_guid"], num:200}))
-    .features.map(f => f.attributes).filter(i => /\[dot cond_\w+\]/.test(i.issue_desc));
+    outFields:["OBJECTID","issue_desc","issue_status","issue_severity","reported_date","source_guid","rts_signoff_date"], num:200}))
+    .features.map(f => f.attributes).filter(i => /\[dot cond_\w+\]/.test(i.issue_desc) && !handled(i));
   if (dotOpen.length){
     const fld = i => i.issue_desc.match(/\[dot (cond_\w+)\]/)[1];
     const flds = [...new Set(dotOpen.map(fld))].filter(f => CONDS.some(c => c[0] === f));
@@ -4420,10 +4504,8 @@ async function processAssetAudit(x){
       const after = src ? (src.insp_date || 0) : (i.reported_date || 0);
       const next = iList.find(r => (r.insp_date || 0) > after);   // newest first
       if (!next || next[fld(i)] !== "ok") return;
-      closes.push({attributes:{OBJECTID:i.OBJECTID, issue_status:"resolved", resolved_date: next.insp_date,
-        resolved_by: String(next.inspector_name || "").slice(0, 64),
-        resolution_notes: `Marked OK on the ${fmtDate(next.insp_date)} inspection`}});
-      i.issue_status = "resolved";
+      const cl = closeOrSignOff(i, next.inspector_name || "", next.insp_date, `Marked OK on the ${fmtDate(next.insp_date)} inspection`);
+      if (cl) closes.push(cl);
     });
   }
 
@@ -4432,12 +4514,12 @@ async function processAssetAudit(x){
   events.forEach(e => { if (!evFailed[g8s(e.GlobalID)]){
     const k = g8s(e.equip_guid);
     lastClean[k] = Math.max(lastClean[k]||0, e.event_date||0); } });
-  allIss.filter(isOpen).forEach(i => {
+  allIss.filter(i => isOpen(i) && !handled(i)).forEach(i => {
     const m = i.issue_desc.match(/\[maint ([0-9a-f]{8})\]/); if (!m) return;
     const src = events.find(e => g8s(e.GlobalID) === m[1]); if (!src) return;
     if ((lastClean[g8s(src.equip_guid)]||0) > (src.event_date||0)){
-      closes.push({attributes:{OBJECTID:i.OBJECTID, issue_status:"resolved"}});
-      i.issue_status = "resolved";
+      const cl = closeOrSignOff(i, null, lastClean[g8s(src.equip_guid)], "Clean maintenance re-run");
+      if (cl) closes.push(cl);
     }
   });
   if (adds.length || closes.length)
@@ -4452,10 +4534,12 @@ async function processAssetAudit(x){
     const due = Math.round((when || Date.now()) + months * 30.44 * 86400000);
     const days = (due - Date.now()) / 86400000;
     const status = days < 0 ? "overdue" : (days <= 90 ? "due_soon" : "current");
-    clockUpdates.push({attributes:{OBJECTID: clock.OBJECTID, last_completed: when,
-      due_date: due, completed_by_guid: byGuid, sched_status: status}});
+    // a completed check ends any extension (BNSF decision 2026-12-03)
+    const noExt = {ext_original_due: null, ext_reason: null, ext_by: null, ext_date: null};
+    clockUpdates.push({attributes: Object.assign({OBJECTID: clock.OBJECTID, last_completed: when,
+      due_date: due, completed_by_guid: byGuid, sched_status: status}, noExt)});
     Object.assign(clock, {last_completed: when, due_date: due,
-      completed_by_guid: byGuid, sched_status: status});
+      completed_by_guid: byGuid, sched_status: status}, noExt);
   };
   // 5a. audit clock (held by open criticals)
   const latest = audFs.features[0] && audFs.features[0].attributes;
@@ -4602,23 +4686,38 @@ async function loadBring(x){
     const guid = String(x.attrs.GlobalID).replace(/[{}]/g,"");
     const fs = await layers.issues.queryFeatures({
       where:`asset_guid='{${guid}}' AND issue_status IN ('open','in_progress')`,
-      outFields:["OBJECTID","GlobalID","issue_severity","issue_desc","parts_needed","reported_by","reported_date"],
+      outFields:["OBJECTID","GlobalID","issue_severity","issue_desc","parts_needed","reported_by","reported_date",
+        "rts_signoff_by","rts_signoff_date","resolution_notes"],
       orderByFields:["reported_date DESC"], num:200});
     if (x.attrs.equipment_id !== selected) return;  // user moved on mid-query
     const items = fs.features.map(f => f.attributes);
     const crit = items.filter(i => i.issue_severity === "critical");
     const rest = items.filter(i => i.issue_severity !== "critical");
     x.critOpen = crit.map(i => stripTags(i.issue_desc).slice(0, 90));
+    x.critAwait = crit.filter(i => i.rts_signoff_date).length;
     x.majorOpen = rest.filter(i => i.issue_severity === "major").map(i => stripTags(i.issue_desc).slice(0, 90));
     const nc0 = colorOf(x);
     if (nc0 !== x.color){ x.color = nc0; renderList(currentListItems()); }
     if ($("dReady")) $("dReady").innerHTML = readyHtml(x);
     const hdr = (txt, color) => `<div style="font-size:11px;letter-spacing:.07em;text-transform:uppercase;color:${color};font-weight:800;margin:8px 0 4px">${txt}</div>`;
+    // fix-by window + return to service (BNSF decisions 2026-12-03)
+    const fixLine = i => { if (!i.reported_date) return "";
+      const by = fixBy(i), late = Date.now() > by;
+      return late ? ` · <b style="color:var(--bad)">Overdue — should have been fixed by ${fmtDate(by)}</b>`
+                  : ` · fix by ${fmtDate(by)}`; };
+    const signed = i => i.issue_severity === "critical" && i.rts_signoff_date;
+    const btnFor = i => signed(i)
+      ? (isManager() ? `<button class="btn red issConfirm" data-oid="${i.OBJECTID}" style="margin-top:4px">Confirm fixed</button>
+          <button class="btn gray issNotFixed" data-oid="${i.OBJECTID}" style="margin-top:4px">Not fixed</button>`
+                     : `<div style="margin-top:4px;color:var(--warn)">Waiting for a BNSF manager</div>`)
+      : `<button class="btn gray issResolve" data-oid="${i.OBJECTID}" style="margin-top:4px">${
+          i.issue_severity === "critical" ? "Sign off as fixed…" : "Resolve…"}</button>`;
     const row = (i, color) => `<div class="clock" data-iss="${i.OBJECTID}"><div class="cn">${esc(stripTags(i.issue_desc))}
       ${i.parts_needed ? `<div class="cd"><b style="color:${color}">Bring:</b> ${esc(i.parts_needed)}</div>` : ""}
-      <div class="cd">${i.reported_by ? "Reported by " + esc(i.reported_by) + " · " : ""}${fmtDate(i.reported_date)}</div></div>
-      <div class="cd" style="text-align:right;flex:none">${title(i.issue_severity)}<br>
-        <button class="btn gray issResolve" data-oid="${i.OBJECTID}" style="margin-top:4px">Resolve…</button></div></div>`;
+      <div class="cd">${i.reported_by ? "Reported by " + esc(i.reported_by) + " · " : ""}${fmtDate(i.reported_date)}${fixLine(i)}</div>
+      ${signed(i) ? `<div class="cd" style="color:var(--warn)"><b>Fixed — signed off by ${esc(i.rts_signoff_by || "?")} on ${fmtDate(i.rts_signoff_date)}</b>${
+        i.resolution_notes ? ": " + esc(i.resolution_notes) : ""}. Stays Not ready until a BNSF manager confirms.</div>` : ""}</div>
+      <div class="cd" style="text-align:right;flex:none">${title(i.issue_severity)}<br>${btnFor(i)}</div></div>`;
     let html = notes ? `<div style="margin-bottom:8px">${esc(notes)}</div>` : "";
     if (crit.length)
       html += hdr("Critical — resolve urgently", "var(--bad)") + crit.map(i => row(i, "var(--bad)")).join("");
@@ -4637,9 +4736,11 @@ async function loadBring(x){
       ev.preventDefault();
       const oid = +l.dataset.oid;
       if (document.getElementById("issres_" + oid)) return;
+      const isCrit = (items.find(i => i.OBJECTID === oid) || {}).issue_severity === "critical";
       l.closest("[data-iss]").insertAdjacentHTML("afterend", `<div class="issres" id="issres_${oid}">
         <input type="text" maxlength="500" placeholder="What was done to fix it (required)">
-        <button class="btn red">Mark resolved</button><button class="btn gray">Cancel</button>
+        <button class="btn red">${isCrit ? "Sign off as fixed" : "Mark resolved"}</button><button class="btn gray">Cancel</button>
+        ${isCrit ? `<div class="cd" style="flex-basis:100%">Critical problem: your sign-off goes to a BNSF manager, who confirms it before the trailer counts as ready.</div>` : ""}
         <label class="cd" style="flex-basis:100%;display:flex;gap:6px;align-items:center"><input type="checkbox" class="issRcChk"> Add a receipt for this next (parts, supplies or shop work)</label></div>`);
       const box = document.getElementById("issres_" + oid), inp = box.querySelector("input"),
             ok = box.querySelector(".btn.red");
@@ -4653,14 +4754,15 @@ async function loadBring(x){
         const wantRc = box.querySelector(".issRcChk").checked, i0 = items.find(i => i.OBJECTID === oid) || {};
         const rcFor = {gid: i0.GlobalID, desc: stripTags(i0.issue_desc).slice(0, 80), note};
         try {
-          const sentR = await submitJob({what: `Resolve issue — ${x.attrs.equipment_id}`, eid: x.attrs.equipment_id, ts: Date.now(),
-            steps: [{op:"update", layer:"issues", attrs:{OBJECTID: oid,
-              issue_status: "resolved", resolved_date: Date.now(),
-              resolved_by: String(window.__userName || $("who").textContent || "").slice(0,64),
-              resolution_notes: note.slice(0,500)}}]});
+          const upd = isCrit
+            ? {OBJECTID: oid, rts_signoff_date: Date.now(), rts_signoff_by: meName(), resolution_notes: note.slice(0,500)}
+            : {OBJECTID: oid, issue_status: "resolved", resolved_date: Date.now(), resolved_by: meName(),
+               resolution_notes: note.slice(0,500)};
+          const sentR = await submitJob({what: `${isCrit ? "Sign off" : "Resolve"} issue — ${x.attrs.equipment_id}`,
+            eid: x.attrs.equipment_id, ts: Date.now(), steps: [{op:"update", layer:"issues", attrs: upd}]});
           if (sentR === "pending"){
             box.remove();
-            l.closest("[data-iss]").outerHTML = `<div class="issdone">&#8682; Resolved on this phone — waiting to send (no signal).</div>`;
+            l.closest("[data-iss]").outerHTML = `<div class="issdone">&#8682; ${isCrit ? "Signed off" : "Resolved"} on this phone — waiting to send (no signal).</div>`;
             if (wantRc) openReceiptForm(rcFor);
             return;
           }
@@ -4668,7 +4770,7 @@ async function loadBring(x){
           const rowEl = l.closest("[data-iss]");
           const desc = (rowEl.querySelector(".cn").childNodes[0] || {}).textContent || "issue";
           box.remove();
-          rowEl.outerHTML = `<div class="issdone" id="issdone_${oid}">&#10003; Resolved: ${esc(desc.trim().slice(0, 80))}
+          rowEl.outerHTML = `<div class="issdone" id="issdone_${oid}">&#10003; ${isCrit ? "Signed off — waiting for a BNSF manager to confirm" : "Resolved"}: ${esc(desc.trim().slice(0, 80))}
             — <a href="#" style="color:var(--deployed);font-weight:700">Undo</a></div>`;
           const dn = document.getElementById("issdone_" + oid);
           let undone = false;
@@ -4677,16 +4779,57 @@ async function loadBring(x){
             ev2.preventDefault(); if (undone) return; undone = true;
             dn.innerHTML = '<span class="bspin"></span>Undoing…';
             try {
-              await layers.issues.applyEdits({updateFeatures:[{attributes:{OBJECTID: oid, issue_status: "open",
-                resolved_date: null, resolved_by: null, resolution_notes: null}}]});
+              await layers.issues.applyEdits({updateFeatures:[{attributes: isCrit
+                ? {OBJECTID: oid, rts_signoff_date: null, rts_signoff_by: null, resolution_notes: null}
+                : {OBJECTID: oid, issue_status: "open", resolved_date: null, resolved_by: null, resolution_notes: null}}]});
               toast("Undone — the issue is open again");
             } catch(e3){ console.error(e3); toast("Undo failed: " + (e3.message||e3)); }
             loadBring(x); loadHistory(x);
           };
-          try { await processAssetAudit(x); } catch(pe){ console.warn(pe); }   // may release the audit clock
+          if (isCrit) x.critAwait = (x.critAwait || 0) + 1;
+          if ($("dReady")) $("dReady").innerHTML = readyHtml(x);
+          if (!isCrit) try { await processAssetAudit(x); } catch(pe){ console.warn(pe); }   // may release the audit clock
           setTimeout(() => { if (!undone && document.getElementById("issdone_" + oid)){ loadBring(x); loadHistory(x); } }, 15000);
         } catch(e){ console.error(e); toast("Couldn't resolve: " + (e.message||e));
-          ok.disabled = false; ok.textContent = "Mark resolved"; }
+          ok.disabled = false; ok.textContent = isCrit ? "Sign off as fixed" : "Mark resolved"; }
+      };
+    });
+    // BNSF manager: confirm the contractor's sign-off (closes the problem) or send it back
+    host.querySelectorAll(".issConfirm").forEach(b => b.onclick = async () => {
+      const oid = +b.dataset.oid;
+      b.disabled = true; b.innerHTML = '<span class="bspin"></span>Confirming…';
+      try {
+        const sent = await submitJob({what: `Confirm fixed — ${x.attrs.equipment_id}`, eid: x.attrs.equipment_id, ts: Date.now(),
+          steps: [{op:"update", layer:"issues", attrs:{OBJECTID: oid, issue_status: "resolved",
+            resolved_date: Date.now(), resolved_by: meName(), rts_confirmed_by: meName(), rts_confirmed_date: Date.now()}}]});
+        b.closest("[data-iss]").outerHTML = `<div class="issdone">${sent === "pending"
+          ? "&#8682; Confirmed on this phone — waiting to send (no signal)."
+          : "&#10003; Confirmed fixed — the problem is closed."}</div>`;
+        x.critAwait = Math.max(0, (x.critAwait || 1) - 1);
+        if (sent !== "pending") try { await processAssetAudit(x); } catch(pe){ console.warn(pe); }   // may release the audit clock
+        setTimeout(() => { if (selected === x.attrs.equipment_id){ loadBring(x); loadHistory(x); } }, 15000);
+      } catch(e){ console.error(e); toast("Couldn't confirm: " + (e.message||e)); b.disabled = false; b.textContent = "Confirm fixed"; }
+    });
+    host.querySelectorAll(".issNotFixed").forEach(b => b.onclick = () => {
+      const oid = +b.dataset.oid;
+      if (document.getElementById("issnf_" + oid)) return;
+      b.closest("[data-iss]").insertAdjacentHTML("afterend", `<div class="issres" id="issnf_${oid}">
+        <input type="text" maxlength="300" placeholder="What is still wrong (required)">
+        <button class="btn red">Send back</button><button class="btn gray">Cancel</button></div>`);
+      const box = document.getElementById("issnf_" + oid), inp = box.querySelector("input"), ok = box.querySelector(".btn.red");
+      inp.focus();
+      box.querySelector(".btn.gray").onclick = () => box.remove();
+      ok.onclick = async () => {
+        const why = inp.value.trim(); if (!why) return toast("Say what is still wrong");
+        ok.disabled = true; ok.innerHTML = '<span class="bspin"></span>Saving…';
+        const i0 = items.find(i => i.OBJECTID === oid) || {};
+        try {
+          await submitJob({what: `Not fixed — ${x.attrs.equipment_id}`, eid: x.attrs.equipment_id, ts: Date.now(),
+            steps: [{op:"update", layer:"issues", attrs:{OBJECTID: oid, rts_signoff_date: null, rts_signoff_by: null,
+              resolution_notes: (`Sent back by ${meName()} ${fmtDate(Date.now())}: ${why}` +
+                (i0.resolution_notes ? ` | earlier sign-off: ${i0.resolution_notes}` : "")).slice(0, 500)}}]});
+          box.remove(); loadBring(x);
+        } catch(e){ console.error(e); toast("Couldn't save: " + (e.message||e)); ok.disabled = false; ok.textContent = "Send back"; }
       };
     });
     const chip = $("dAuditChip");
