@@ -4754,8 +4754,11 @@ async function loadBring(x){
         const wantRc = box.querySelector(".issRcChk").checked, i0 = items.find(i => i.OBJECTID === oid) || {};
         const rcFor = {gid: i0.GlobalID, desc: stripTags(i0.issue_desc).slice(0, 80), note};
         try {
+          const prevNote = String(i0.resolution_notes || "");
           const upd = isCrit
-            ? {OBJECTID: oid, rts_signoff_date: Date.now(), rts_signoff_by: meName(), resolution_notes: note.slice(0,500)}
+            ? {OBJECTID: oid, rts_signoff_date: Date.now(), rts_signoff_by: meName(),
+               // keep a manager's earlier "Sent back" reason with the new sign-off
+               resolution_notes: (/^Sent back/.test(prevNote) ? `${note} | ${prevNote}` : note).slice(0,500)}
             : {OBJECTID: oid, issue_status: "resolved", resolved_date: Date.now(), resolved_by: meName(),
                resolution_notes: note.slice(0,500)};
           const sentR = await submitJob({what: `${isCrit ? "Sign off" : "Resolve"} issue — ${x.attrs.equipment_id}`,
@@ -4805,6 +4808,7 @@ async function loadBring(x){
         b.closest("[data-iss]").outerHTML = `<div class="issdone">${sent === "pending"
           ? "&#8682; Confirmed on this phone — waiting to send (no signal)."
           : "&#10003; Confirmed fixed — the problem is closed."}</div>`;
+        toast(sent === "pending" ? "Confirmed on this phone — waiting to send" : "Confirmed fixed — the problem is closed");
         x.critAwait = Math.max(0, (x.critAwait || 1) - 1);
         if (sent !== "pending") try { await processAssetAudit(x); } catch(pe){ console.warn(pe); }   // may release the audit clock
         setTimeout(() => { if (selected === x.attrs.equipment_id){ loadBring(x); loadHistory(x); } }, 15000);
