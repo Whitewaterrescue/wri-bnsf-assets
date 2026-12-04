@@ -1189,6 +1189,7 @@ async function boot(force){
     catch(e2){ activeTrip = []; }
   }
   syncTripBanner();
+  applyMyRegion();
   applyViewMode(localStorage.getItem("ar_view") || (window.isAdmin ? "admin" : "inspector"));
   renderList(currentListItems());
   // admins land on the dashboard; inspectors land on their asset list
@@ -1227,6 +1228,36 @@ async function boot(force){
   }
 }
 
+// ---- hazmat manager's own region first (Paul Hester 2026-12-03): a manager opens on their region;
+// every other region is one tap away under "Region (all)". Matched on the ArcGIS full name against
+// the manager names on the assets; HM_LOGINS maps a username when the names differ. Choosing
+// "Region (all)" is remembered on this device; picking their own region again clears that.
+const HM_LOGINS = {};   // "arcgis username": "Manager Name"
+const normName = s => String(s || "").toLowerCase().replace(/[^a-z]/g, "");
+function myManager(){
+  const u = String(window.__user || "").toLowerCase();
+  if (HM_LOGINS[u]) return HM_LOGINS[u];
+  const n = normName(window.__userName);
+  if (!n) return null;
+  return [...new Set(assets.map(x => x.attrs.hazmat_manager).filter(Boolean))]
+    .find(m => m !== "Test Manager" && normName(m) === n) || null;
+}
+function rememberRegionPick(val){
+  const mine = myManager(); if (!mine) return;
+  try { if (!val) localStorage.setItem("ar_region_pick", "all"); else if (val === mine) localStorage.removeItem("ar_region_pick"); } catch(e){}
+}
+function applyMyRegion(){
+  const mine = myManager(), sel = $("flt_hazmat_manager");
+  if (!mine || !sel || localStorage.getItem("ar_region_pick") === "all") return false;
+  if (![...sel.options].some(o => o.value === mine)) return false;
+  sel.value = mine; sel.classList.add("on");
+  filterState.hazmat_manager = mine;
+  const pts = assets.filter(x => x.attrs.hazmat_manager === mine && x.geom).map(x => x.geom);
+  if (pts.length && view) view.goTo(pts, {animate:false}).catch(() => {});
+  toast(`Showing your region: ${REGION_LABEL[mine] || mine}. Choose "Region (all)" to see every region.`);
+  return true;
+}
+
 // ---- attribute filters (built from whatever the data actually has) ----
 const FILTER_DEFS = [
   ["hazmat_manager", "Region", v => REGION_LABEL[v] || v], ["contractor_name", "Contractor"],
@@ -1251,6 +1282,7 @@ function buildFilters(){
     sel.onchange = () => {
       filterState[field] = sel.value || null;
       sel.classList.toggle("on", !!sel.value);
+      if (field === "hazmat_manager") rememberRegionPick(sel.value);
       renderList(currentListItems());
     };
     host.appendChild(sel);
@@ -3024,8 +3056,8 @@ window.openNativeIssue = () => {
      <textarea id="niDesc" class="nfin" placeholder="Describe the issue (required)" style="min-height:80px"></textarea>
      <textarea id="niParts" class="nfin" placeholder="Parts / materials needed — feeds the bring list" style="min-height:50px"></textarea>
      ${nfInput("niWho","Your name",1)}
-     <div style="font-size:12.5px;color:var(--text-dim);margin:4px 0">Photo (optional)</div>
-     <input id="niFile" type="file" class="nfin" accept="image/*,.pdf">
+     <div style="font-size:12.5px;color:var(--text-dim);margin:4px 0">Photo of the problem (required)</div>
+     <input id="niFile" type="file" class="nfin" accept="image/*">
      <button class="btn red" id="niSubmit" style="width:100%;margin:10px 0">Submit issue</button>`;
   const ik = "issue:" + String(a.GlobalID).replace(/[{}]/g,"");
   const iIds = ["niSev","niDesc","niParts","niWho"];
@@ -3045,6 +3077,7 @@ window.openNativeIssue = () => {
     if (!sev){ nag($("niSev")); return toast("Select a severity"); }
     if (!desc){ nag($("niDesc")); return toast("Describe the issue"); }
     if (!who){ nag($("niWho")); return toast("Your name is required"); }
+    if (!$("niFile").files[0]){ nag($("niFile")); return toast("Add a photo of the problem"); }   // Paul Hester 2026-12-03
     $("niSubmit").disabled = true; $("niSubmit").textContent = "Submitting…";
     try {
       const ts = Math.floor(Date.now() / 1000) * 1000;
@@ -3721,6 +3754,33 @@ window.openNativeDOT = () => {
 // the S123 paged form stays available as the low-connectivity fallback).
 // Writes the SAME records the survey does (audit inspection + deviation child
 // rows, [CRITICAL] tags, verdict), so issues/clock/resolution are identical.
+// Photos (Paul Hester 2026-12-03): one set to show the equipment and where it sits, then new
+// ones only when there's a problem. The audit's 3 photos are required until an audit on record
+// has a full set (named audit-area_/front_/rear_, or an older audit with 3+ photos); after that
+// they're optional. The last answer per asset is kept on the phone for audits with no signal.
+const PHOTO_SET_KEY = "ar_photoset";
+async function photoSetOn(x){
+  const eid = x.attrs.equipment_id; let cache = {};
+  try { cache = JSON.parse(localStorage.getItem(PHOTO_SET_KEY) || "{}") || {}; } catch(e){}
+  if (isOff()) return cache[eid] || 0;
+  try {
+    const guid = String(x.attrs.GlobalID).replace(/[{}]/g,"");
+    const fs = await layers.insp.queryFeatures({where:`asset_guid='{${guid}}' AND insp_type='audit_inventory'`,
+      outFields:["OBJECTID","insp_date"], orderByFields:["insp_date DESC"], num:50});
+    let found = 0;
+    if (fs.features.length){
+      const res = await layers.insp.queryAttachments({objectIds: fs.features.map(f => f.attributes.OBJECTID)});
+      for (const f of fs.features){
+        const names = (res[f.attributes.OBJECTID] || []).map(at => at.name || "");
+        if (["area","front","rear"].every(k => names.some(n => n.startsWith(`audit-${k}_`))) || names.length >= 3){
+          found = f.attributes.insp_date || 1; break; }
+      }
+    }
+    if (found) cache[eid] = found; else delete cache[eid];
+    try { localStorage.setItem(PHOTO_SET_KEY, JSON.stringify(cache)); } catch(e){}
+    return found;
+  } catch(e){ console.warn("photo set check skipped", e); return cache[eid] || 0; }
+}
 window.openNativeAudit = async () => {
   const x = byId[selected]; if (!x) return;
   const a = x.attrs;
@@ -3728,7 +3788,7 @@ window.openNativeAudit = async () => {
               {html:"<div style='color:var(--text-dim)'>Loading item list…</div>", stack:true});
   try {
     const guid = String(a.GlobalID).replace(/[{}]/g,"");
-    const [fs, binFs] = await Promise.all([
+    const [fs, binFs, photoSet] = await Promise.all([
       layers.baseline.queryFeatures({where:`asset_guid='{${guid}}'`,
         outFields:["item_code","item_desc","item_category","expected_qty","item_unit",
                    "critical_item","replace_qty","baseline_notes","bin_code"],
@@ -3736,6 +3796,7 @@ window.openNativeAudit = async () => {
       layers.bins.queryFeatures({where:`asset_guid='{${guid}}'`,
         outFields:["OBJECTID","bin_code","bin_label","bin_location","seal_status","sealed_by","sealed_date"],
         num:200}).catch(() => ({features:[]})),   // bins table may not exist yet
+      photoSetOn(x),
     ]);
     const items = fs.features.map(f => f.attributes);
     if (!items.length){ $("oBody").innerHTML = "No baseline inventory on file for this asset."; return; }
@@ -3853,7 +3914,10 @@ window.openNativeAudit = async () => {
       <button class="btn gray" id="audAddBtn" style="width:100%;margin:4px 0 2px">+ Add an item</button>
       <div class="cd">Items you add are recorded on this audit and become part of what
       this trailer should carry from now on.</div>
-      <div class="invcat">Photos — all 3 required</div>
+      <div class="invcat">${photoSet ? "Photos — optional" : "Photos — all 3 required"}</div>
+      <div class="cd" style="margin:-2px 0 4px">${photoSet
+        ? `This asset's photo set is on record (${fmtDate(photoSet)}). Retake only if something changed; photograph problems on the problem report.`
+        : "First photo set for this asset. After this, photos are only needed when something changes or for a problem."}</div>
       ${phSlots.map(([k, lbl]) => `
         <label class="phslot" id="ph_${k}" style="display:flex;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid var(--border);cursor:pointer">
           <input type="file" accept="image/*" capture="environment" data-slot="${k}" style="display:none">
@@ -3983,7 +4047,7 @@ window.openNativeAudit = async () => {
       collapsed.has(s) ? collapsed.delete(s) : collapsed.add(s);
       syncRows();
     });
-    const phReady = () => phSlots.every(([k]) => phFiles[k]);
+    const phReady = () => !!photoSet || phSlots.every(([k]) => phFiles[k]);
     const binsReady = () => sealedBins.every(bn => binAnswers[bn.bin_code]);
     const phSync = () => {
       $("audSubmit").disabled = !(phReady() && binsReady());
@@ -3996,6 +4060,7 @@ window.openNativeAudit = async () => {
           + "Your entries are saved on this phone until you submit."
         : "Your entries are saved on this phone until you submit.";
     };
+    phSync();   // a photo set on record (and no sealed bins) means Submit is ready from the start
     // seal question: explicit choice required; a broken seal expands the bin's
     // members for normal counting, intact re-hides them at expected quantity
     $("oBody").querySelectorAll(".binans").forEach(btn => btn.onclick = () => {
@@ -4226,7 +4291,7 @@ window.openNativeAudit = async () => {
         // photos: the audit row is already in — a failed upload must not lose it
         step = "uploading photos"; busy("Uploading photos…");
         sub.photos = sub.photos || [];
-        const uploads = phSlots.map(([k]) => [k, phFiles[k]])
+        const uploads = phSlots.map(([k]) => [k, phFiles[k]]).filter(([, f]) => f)   // optional once a set is on record
           .concat((phFiles.extra || []).map((f, n) => ["extra" + (n + 1), f]));
         const failed = [];
         for (const [k, f] of uploads){
