@@ -429,6 +429,7 @@
   <div id="oBody"></div>
 </div>
 
+<script src="qrcodegen.js"></script>
 <script src="https://js.arcgis.com/4.29/"></script>
 <script>
 require([
@@ -2668,6 +2669,15 @@ const TRIP_KIT = ["Pink zip ties (tote + door seals)","Standard zip ties","Spray
   "Absorbent pads (skimmer function test)","Engine oil, filters, grease gun (maintenance visits)",
   "Wheel chocks / jack pad","Fire extinguisher exchange units (if due)","DOT paperwork folder (1 copy stays with trailer)",
   "This packet — one inventory sheet per asset"];
+// QR drawn in the page (Nayuki qrcodegen, vendored): the trip link never goes to an outside QR service.
+function qrSvg(text, px){
+  try {
+    const q = window.qrcodegen.QrCode.encodeText(text, window.qrcodegen.QrCode.Ecc.MEDIUM), n = q.size, b = 2;
+    let d = "";
+    for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) if (q.getModule(x, y)) d += `M${x+b} ${y+b}h1v1h-1z`;
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="${px}" height="${px}" viewBox="0 0 ${n+2*b} ${n+2*b}" shape-rendering="crispEdges" role="img" aria-label="trip QR"><rect width="100%" height="100%" fill="#fff"/><path d="${d}" fill="#000"/></svg>`;
+  } catch(e){ console.error(e); return ""; }
+}
 async function buildTripSheet(eids){
   const xs = eids.map(id => byId[id]).filter(Boolean);
   if (!xs.length) return;
@@ -2708,8 +2718,7 @@ async function buildTripSheet(eids){
       ${PRINT_BTN}
       <h1>Inspection Trip Sheet <small>generated ${new Date().toLocaleDateString()} · ${data.length} assets · WRI BNSF Asset Readiness</small></h1>
       <div class="access" style="display:flex;gap:14px;align-items:center">
-        <img src="https://api.qrserver.com/v1/create-qr-code/?size=130x130&data=${encodeURIComponent(tripUrl)}"
-             width="130" height="130" alt="trip QR">
+        ${qrSvg(tripUrl, 130)}
         <div><b>Take this trip mobile:</b> scan with your phone, sign in, and the app
         scopes to these ${data.length} sites (it also follows your login automatically).</div>
       </div>
