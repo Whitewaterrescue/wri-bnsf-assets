@@ -635,10 +635,10 @@ async function submitJob(job){
     await runJob(job);
     await draftDel("out:" + job.id);
     if (job.warn) toast("Saved, but " + job.warn);
-    refreshDrafts();
+    await refreshDrafts();   // callers redraw the card next: it must already know the outbox
     return "sent";
   } catch(e){
-    if (netErr(e)){ job.pending = true; await draftPut("out:" + job.id, job); refreshDrafts(); return "pending"; }
+    if (netErr(e)){ job.pending = true; await draftPut("out:" + job.id, job); await refreshDrafts(); return "pending"; }
     // the server refused it: nothing will fix that by retrying — drop the job
     if (!Object.keys(job.done || {}).length) await draftDel("out:" + job.id);
     throw e;
