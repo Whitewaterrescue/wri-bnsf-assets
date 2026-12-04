@@ -439,7 +439,8 @@ require([
   "esri/core/reactiveUtils","esri/geometry/support/webMercatorUtils","esri/rest/support/FeatureSet"
 ], function(OAuthInfo, esriId, EsriMap, MapView, GraphicsLayer, Graphic, Point, FeatureLayer, Locate, reactiveUtils, webMercatorUtils, FeatureSet){
 
-const SVC = "https://services6.arcgis.com/Ji79lWGR5B33LhY7/arcgis/rest/services/WRI_BNSF_Asset_Readiness/FeatureServer";
+const SVC_MAIN = "https://services6.arcgis.com/Ji79lWGR5B33LhY7/arcgis/rest/services/WRI_BNSF_Asset_Readiness/FeatureServer";
+let SVC = SVC_MAIN;   // a contractor login switches this to their filtered view (pointLayersAt)
 const PORTAL = "https://www.arcgis.com";
 const COLORS = {overdue:"#ef4444", due_soon:"#f59e0b", current:"#22c55e", deployed:"#3b82f6", none:"#6b7280"};
 const SEVERITY = {overdue:0, due_soon:1, current:2, suspended:3};
@@ -813,21 +814,11 @@ let assets = [], byId = {}, byGuid = {}, selected = null, view, gLayer, nearMode
 let extentFilter = false;   // "Map area" chip: scope the asset list to the current map extent
 let tripMode = false; const tripSel = new Set();   // insertion order = visit order
 let activeTrip = [];   // built trip: the UI scopes to these ids until cleared (persists)
-const layers = {
-  assets: new FeatureLayer({url: SVC + "/0"}),
-  sched:  new FeatureLayer({url: SVC + "/11"}),
-  equip:  new FeatureLayer({url: SVC + "/5"}),
-  deploy: new FeatureLayer({url: SVC + "/10"}),
-  insp:   new FeatureLayer({url: SVC + "/2"}),
-  maint:  new FeatureLayer({url: SVC + "/7"}),
-  mtasks: new FeatureLayer({url: SVC + "/8"}),
-  issues: new FeatureLayer({url: SVC + "/4"}),
-  baseline: new FeatureLayer({url: SVC + "/1"}),
-  counts: new FeatureLayer({url: SVC + "/3"}),
-  trips: new FeatureLayer({url: SVC + "/12"}),   // per-user active trip
-  bins:  new FeatureLayer({url: SVC + "/13"}),   // sealed inventory bins
-  receipts: new FeatureLayer({url: SVC + "/15"}),   // repair / supply receipts (history only)
-};
+// trips (12) = per-user active trip; bins (13) = sealed inventory bins; receipts (15) = repair /
+// supply receipts (history only). A contractor's view has the same layer ids minus 12 and 14.
+const LAYER_IDS = {assets:0, sched:11, equip:5, deploy:10, insp:2, maint:7, mtasks:8, issues:4,
+  baseline:1, counts:3, trips:12, bins:13, receipts:15};
+const layers = {};   // built by pointLayersAt() below, once the offline wrapper exists
 
 // ================= offline (Cody 2026-11-07): the app opens with no signal =================
 // Every read is kept on this phone (IndexedDB "ar_offline"):
@@ -972,7 +963,59 @@ function offlineWrap(lyr){
   lyr.applyEdits = (...a) => window.__offline
     ? Promise.reject(new Error("Failed to fetch — no signal when the app opened; sign in to send")) : oe(...a);
 }
-Object.values(layers).forEach(offlineWrap);
+// Contractor stamp (Paul Hester 2026-12-03): every new row on an asset-linked table carries its
+// asset's contractor, so a contractor's filtered view shows it at once (and the outbox's duplicate
+// check, which reads back through that view, finds it). ops/stamp_contractor.py fixes older rows.
+const STAMP_KEYS = new Set(["sched","equip","deploy","insp","maint","mtasks","issues","baseline","counts","bins","receipts"]);
+const gk = v => String(v || "").replace(/[{}]/g, "").toLowerCase();
+function contractorFor(at){
+  let x = (at.asset_equipment_id && byId[at.asset_equipment_id]) || (at.asset_guid && byGuid[gk(at.asset_guid)])
+       || (at.parent_key && byId[at.parent_key]) || null;
+  if (!x){
+    const k = gk(at.equip_guid || at.equip_id || at.parent_key);
+    if (k) x = assets.find(a => (a.equip || []).some(e => gk(e.GlobalID) === k || gk(e.equip_id) === k)) || null;
+  }
+  if (!x && selected) x = byId[selected];
+  return x ? (x.attrs.contractor_name || null) : null;
+}
+function stampWrap(lyr){
+  const ae = lyr.applyEdits;
+  lyr.applyEdits = (edits, ...rest) => {
+    ((edits && edits.addFeatures) || []).forEach(f => {
+      const at = f && (f.attributes || f);
+      if (at && at.contractor_name === undefined) at.contractor_name = contractorFor(at);
+    });
+    return ae(edits, ...rest);
+  };
+}
+function pointLayersAt(base){
+  SVC = base;
+  for (const [k, id] of Object.entries(LAYER_IDS)){
+    const L = new FeatureLayer({url: base + "/" + id});
+    offlineWrap(L);
+    if (STAMP_KEYS.has(k)) stampWrap(L);
+    layers[k] = L;
+  }
+}
+pointLayersAt(SVC_MAIN);
+
+// ---- contractor logins (Paul Hester 2026-12-03; Cody 2026-12-04): a member of the private group
+// "BNSF Contractor - <name>" works ONLY through that contractor's view (their assets and records,
+// filtered in ArcGIS, no deletes) plus a read-only fleet map. The views carry the tags below;
+// ops/contractor_views.py makes and shares them. Admins and managers are never contractors.
+const myCo = () => (window.contractor && window.contractor.name) || "WRI";
+async function resolveContractor(self, token){
+  if (!self || window.isAdmin || window.hmName) return null;
+  const g = (self.groups || []).find(x => x && /^BNSF Contractor - /.test(x.title || ""));
+  if (!g) return null;
+  const name = g.title.replace(/^BNSF Contractor - /, "").trim();
+  const r = await (await fetch(`${PORTAL}/sharing/rest/content/groups/${g.id}?f=json&num=100&token=${token}`)).json();
+  const items = r.items || [];
+  const v = items.find(i => (i.tags || []).includes("bnsf-readiness-contractor"));
+  const f = items.find(i => (i.tags || []).includes("bnsf-readiness-fleet"));
+  return {name, url: v && v.url ? v.url.replace(/\/$/, "") : null,
+          fleet: f && f.url ? f.url.replace(/\/$/, "") + "/0" : null};
+}
 
 // keep whole trailers on the phone: what an audit, the guide, the card and
 // History read. Opening a card does it quietly; trips do it for every stop.
@@ -1065,6 +1108,8 @@ async function boot(force){
     cred = {userId: localStorage.getItem("ar_user") || "offline"};
     window.isAdmin = localStorage.getItem("ar_admin") === "1";
     window.hmName = localStorage.getItem("ar_hm") || null;
+    try { window.contractor = JSON.parse(localStorage.getItem("ar_contractor") || "null"); } catch(e){ window.contractor = null; }
+    if (window.contractor && window.contractor.url) pointLayersAt(window.contractor.url);
     window.__userName = localStorage.getItem("ar_fullname") || cred.userId;
     $("who").textContent = cred.userId + " · offline";
     $("loadMsg").textContent = "No signal — opening what's saved on this phone…";
@@ -1081,9 +1126,20 @@ async function boot(force){
     window.isAdmin = !!self && (self.role === "org_admin" || ADMIN_USERS.includes(self.username));
     window.__userName = (self && self.fullName) || cred.userId;   // inspector-name autofill
     window.hmName = resolveHm(self);
+    window.contractor = await resolveContractor(self, cred.token);
   } catch(e){ console.warn("admin check failed", e); }
+  if (window.contractor){
+    if (!window.contractor.url){   // fail closed: a contractor never falls back to the full service
+      $("loadMsg").innerHTML = `Your ${esc(window.contractor.name)} access isn't set up yet.<br>Ask WRI to finish setting up your login.`;
+      return;
+    }
+    pointLayersAt(window.contractor.url);
+  }
+  try { if (window.contractor) localStorage.setItem("ar_contractor", JSON.stringify(window.contractor));
+        else localStorage.removeItem("ar_contractor"); } catch(e){}
   if (window.isAdmin) $("who").textContent = cred.userId + " · admin";
   else if (window.hmName) $("who").textContent = cred.userId + " · manager";
+  else if (window.contractor) $("who").textContent = cred.userId + " · " + window.contractor.name;
   try { localStorage.setItem("ar_user", cred.userId); localStorage.setItem("ar_admin", window.isAdmin ? "1" : "0");
         localStorage.setItem("ar_fullname", window.__userName || cred.userId);
         if (window.hmName) localStorage.setItem("ar_hm", window.hmName); else localStorage.removeItem("ar_hm"); } catch(e){}
@@ -1142,6 +1198,7 @@ async function boot(force){
     [String(x.attrs.GlobalID || "").replace(/[{}]/g, "").toLowerCase(), x]));
 
   gLayer = new GraphicsLayer();
+  const fleetLayer = new GraphicsLayer();   // contractors: everyone else's assets, read-only grey dots
   // Region tint under the status dots (US states only; colors from the BNSF map)
   let regionLayer = null;
   try {
@@ -1160,7 +1217,7 @@ async function boot(force){
   view = new MapView({
     container:"mapDiv", map:new EsriMap({
       basemap: document.documentElement.dataset.theme === "light" ? "gray-vector" : "dark-gray-vector",
-      layers: regionLayer ? [regionLayer, gLayer] : [gLayer]}),
+      layers: regionLayer ? [regionLayer, fleetLayer, gLayer] : [fleetLayer, gLayer]}),
     center:[-105,44], zoom:4, popupEnabled:false,
     ui:{components:["zoom"]}
   });
@@ -1172,11 +1229,24 @@ async function boot(force){
     if (s && extentFilter) renderList(currentListItems());
   });
   drawMarkers(assets);
+  if (window.contractor && window.contractor.fleet){
+    try {
+      const FL = new FeatureLayer({url: window.contractor.fleet}); offlineWrap(FL);
+      const fs = await FL.queryFeatures({where:"1=1", outFields:["equipment_id","asset_type","asset_status","hazmat_manager","contractor_name"],
+        returnGeometry:true, num:2000});
+      fs.features.filter(f => f.geometry && !byId[f.attributes.equipment_id]).forEach(f => fleetLayer.add(new Graphic({
+        geometry: f.geometry, attributes: Object.assign({fleet: 1}, f.attributes),
+        symbol: {type:"simple-marker", color:[150,150,150,0.55], size:6, outline:{color:[60,60,60,0.8], width:0.6}}})));
+    } catch(e){ console.warn("fleet map unavailable", e); }
+  }
   view.on("click", async ev => {
     if (nearMode){ nearPt = ev.mapPoint; nearMode=false; $("nearHint").textContent="Location set — ranking…"; runNearest(); return; }
-    const hit = await view.hitTest(ev, {include:gLayer});
+    const hit = await view.hitTest(ev, {include:[gLayer, fleetLayer]});
     const g = hit.results.find(r => r.graphic && r.graphic.attributes && r.graphic.attributes.eid);
-    if (g) select(g.graphic.attributes.eid, false);
+    if (g) return select(g.graphic.attributes.eid, false);
+    const fl = hit.results.find(r => r.graphic && r.graphic.attributes && r.graphic.attributes.fleet);
+    if (fl){ const a = fl.graphic.attributes;
+      toast(`${a.equipment_id} · ${title(a.asset_type || "")} · ${title(a.asset_status || "")} · ${a.contractor_name || ""} (read-only: not your asset)`); }
   });
 
   buildFilters();
@@ -1398,7 +1468,7 @@ function renderList(items){
   });
   const c = $("fltCount");
   const universe = (window.viewMode === "inspector"
-    ? assets.filter(x => x.attrs.contractor_name === "WRI") : assets)
+    ? assets.filter(x => x.attrs.contractor_name === myCo()) : assets)
     .filter(x => !activeTrip.length || activeTrip.includes(x.attrs.equipment_id)).length;
   if (c) c.textContent = `${items.length} of ${universe} assets shown${activeTrip.length ? " · trip" : ""}`;
   drawMarkers(items);   // map mirrors the active filters
@@ -1517,7 +1587,7 @@ $("fab").onclick = () => { $("detail").classList.remove("open"); showPanel(); };
 let listFilter = "";
 function currentListItems(){
   let items = window.viewMode === "inspector"
-    ? assets.filter(x => x.attrs.contractor_name === "WRI")   // inspectors see their fleet
+    ? assets.filter(x => x.attrs.contractor_name === myCo())   // inspectors see their own fleet
     : assets;
   if (activeTrip.length)   // a built trip scopes everything until cleared
     items = items.filter(x => activeTrip.includes(x.attrs.equipment_id));
@@ -1712,6 +1782,8 @@ document.addEventListener("input", e => {
 window.__navtest = {
   svDebug: id => ({geom: byId[id] && byId[id].geom && (byId[id].geom.toJSON ? byId[id].geom.toJSON() : byId[id].geom), ll: byId[id] && svLL(byId[id].geom), rows: SV.rows}),
   openOverlay, afterSubmitToGuide,
+  peek: () => ({svc: SVC, eids: assets.map(x => x.attrs.equipment_id),   // read-only peek for tests
+    fleet: view ? view.map.layers.toArray().filter(l => l.graphics).flatMap(l => l.graphics.toArray()).filter(g => g.attributes && g.attributes.fleet).map(g => g.attributes.equipment_id) : []}),
   // screenshot/QA harness: boot with an externally supplied (already valid)
   // token instead of the redirect flow — grants nothing the caller lacks
   saveForOffline: ids => saveForOffline(ids),
@@ -5237,6 +5309,7 @@ function svMatch(x, rows){
 }
 async function loadSiteViews(x){
   const host = $("dSite");
+  if (window.contractor){ host.innerHTML = "<span style='color:var(--text-muted)'>Site views aren't shared with contractor logins</span>"; return; }
   if (isOff()){ host.textContent = "Site views show when you have signal."; return; }
   host.textContent = "Loading…";
   try {
@@ -6130,7 +6203,7 @@ function runNearest(){
   const term = $("nearTerm").value.trim().toLowerCase();
   const inclAll = $("nearAll").checked;
   let cands = (window.viewMode === "inspector"
-    ? assets.filter(x => x.attrs.contractor_name === "WRI") : assets).filter(x => x.geom);
+    ? assets.filter(x => x.attrs.contractor_name === myCo()) : assets).filter(x => x.geom);
   if (activeTrip.length) cands = cands.filter(x => activeTrip.includes(x.attrs.equipment_id));
   if (!inclAll) cands = cands.filter(x => x.attrs.asset_status === "available");
   if (term) cands = cands.filter(x => x.cap.includes(term));
@@ -6207,7 +6280,7 @@ function applyViewMode(m){
   rt.textContent = window.viewMode === "inspector" ? "Admin" : "Inspector"; // what you switch TO
   if (window.viewMode === "inspector"){
     if ($("statsPanel").classList.contains("active")) setTab("list");
-    if (selected && !(byId[selected] && byId[selected].attrs.contractor_name === "WRI")){
+    if (selected && !(byId[selected] && byId[selected].attrs.contractor_name === myCo())){
       $("detail").classList.remove("open"); selected = null;   // asset left the visible set
     }
     $("adminRow").style.display = "none";
