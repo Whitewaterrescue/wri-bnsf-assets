@@ -578,8 +578,47 @@ const PENDING_MSG = "No signal — saved on this phone, waiting to send. It send
 const netErr = e => navigator.onLine === false || !!window.__offline
   || /failed to fetch|network|timed? ?out|timeout|load failed|no signal|aborted/i.test(String((e && e.message) || e));
 let outJobs = [];
+// ---- contractor writes go through WRI's write check (write-proxy/, Cody 2026-12-04). A test with a real
+// contractor login showed an ArcGIS view doesn't stop an update outside its filter, so contractor
+// views are read-only and every contractor save goes to this endpoint, which checks the record is
+// theirs and saves it. Staff, managers and admins keep editing the service directly.
+const WRITE_CHECK_URL = window.__writeCheckUrl || "";   // tests may set __writeCheckUrl; the Apps Script web app's /exec URL (set once it's deployed)
+async function writeCheck(payload){
+  if (!WRITE_CHECK_URL) throw new Error("Saving from contractor logins isn't switched on yet: contact WRI");
+  let token = null;
+  try { token = (await esriId.getCredential(PORTAL + "/sharing")).token; } catch(e){}
+  let j;
+  try {
+    const r = await withTimeout(fetch(WRITE_CHECK_URL, {method:"POST", headers:{"Content-Type":"text/plain;charset=utf-8"},
+      body: JSON.stringify(Object.assign({token}, payload))}), 90000, "save");
+    j = await r.json();
+  } catch(e){ throw new Error("Failed to fetch — " + ((e && e.message) || e)); }   // network: stays in the outbox
+  if (j.error) throw new Error(j.error.refused ? "Not allowed: " + j.error.message : j.error.message);
+  return j;
+}
+const editJSON = g => { const geo = g && g.geometry;
+  const o = {attributes: Object.assign({}, (g && g.attributes) || {})};
+  if (geo) o.geometry = geo.toJSON ? geo.toJSON() : geo;
+  return o; };
+async function checkedApplyEdits(lid, edits){
+  edits = edits || {};
+  if ((edits.deleteFeatures || []).length) throw new Error("Not allowed: deleting records");
+  const j = await writeCheck({op: "applyEdits", layer: lid,
+    adds: (edits.addFeatures || []).map(editJSON), updates: (edits.updateFeatures || []).map(editJSON)});
+  const conv = list => (list || []).map(x => ({objectId: x.objectId, globalId: x.globalId || null,
+    error: x.success === false ? {message: (x.error && (x.error.description || x.error.message)) || "not saved"} : null}));
+  return {addFeatureResults: conv(j.addResults), updateFeatureResults: conv(j.updateResults), deleteFeatureResults: []};
+}
+const fileB64 = f => new Promise((ok, no) => { const rd = new FileReader();
+  rd.onload = () => ok(String(rd.result).split(",")[1] || ""); rd.onerror = () => no(rd.error); rd.readAsDataURL(f); });
+async function checkedAttach(lid, objectId, file, name){
+  const up = await writeCheck({op: "addAttachment", layer: lid, oid: objectId, name: name || file.name || "photo.jpg",
+    contentType: file.type || "image/jpeg", dataB64: await fileB64(file)});
+  if (!(up.addAttachmentResult || {}).success) throw new Error(JSON.stringify(up.error || up));
+}
 async function uploadAtt(lid, objectId, file, name){
   if (window.__offline) throw new Error("Failed to fetch — offline");
+  if (window.contractor) return checkedAttach(lid, objectId, file, name);
   const cred = await esriId.getCredential(PORTAL + "/sharing");
   const fd = new FormData();
   fd.append("attachment", file, name || file.name || "photo.jpg");
@@ -988,11 +1027,13 @@ function stampWrap(lyr){
     return ae(edits, ...rest);
   };
 }
-function pointLayersAt(base){
+function pointLayersAt(base, viaWriteCheck){
   SVC = base;
   for (const [k, id] of Object.entries(LAYER_IDS)){
     const L = new FeatureLayer({url: base + "/" + id});
     offlineWrap(L);
+    if (viaWriteCheck) L.applyEdits = edits => window.__offline   // contractor view is read-only
+      ? Promise.reject(new Error("Failed to fetch — no signal when the app opened; sign in to send")) : checkedApplyEdits(id, edits);
     if (STAMP_KEYS.has(k)) stampWrap(L);
     layers[k] = L;
   }
@@ -1109,7 +1150,7 @@ async function boot(force){
     window.isAdmin = localStorage.getItem("ar_admin") === "1";
     window.hmName = localStorage.getItem("ar_hm") || null;
     try { window.contractor = JSON.parse(localStorage.getItem("ar_contractor") || "null"); } catch(e){ window.contractor = null; }
-    if (window.contractor && window.contractor.url) pointLayersAt(window.contractor.url);
+    if (window.contractor && window.contractor.url) pointLayersAt(window.contractor.url, true);
     window.__userName = localStorage.getItem("ar_fullname") || cred.userId;
     $("who").textContent = cred.userId + " · offline";
     $("loadMsg").textContent = "No signal — opening what's saved on this phone…";
@@ -1133,7 +1174,7 @@ async function boot(force){
       $("loadMsg").innerHTML = `Your ${esc(window.contractor.name)} access isn't set up yet.<br>Ask WRI to finish setting up your login.`;
       return;
     }
-    pointLayersAt(window.contractor.url);
+    pointLayersAt(window.contractor.url, true);
   }
   try { if (window.contractor) localStorage.setItem("ar_contractor", JSON.stringify(window.contractor));
         else localStorage.removeItem("ar_contractor"); } catch(e){}
@@ -3215,6 +3256,7 @@ const withTimeout = (p, ms, what) => Promise.race([p,
     rej(new Error(what + " timed out — poor signal")), ms))]);
 async function uploadInspPhoto(objectId, file, name){
   if (window.__offline) throw new Error("Failed to fetch — offline");
+  if (window.contractor) return checkedAttach(2, objectId, file, name);
   // REST addAttachment on the inspections table (JS API FeatureLayer has no
   // attachment-add; same pattern as the DOT/issue forms)
   const cred = await esriId.getCredential(PORTAL + "/sharing");
