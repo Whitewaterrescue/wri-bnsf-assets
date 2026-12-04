@@ -507,7 +507,12 @@ const ISSUE_FIX_DAYS = {critical: 60, major: 90, minor: 90};
 const REGULATORY_CLOCKS = new Set(["dot_inspection", "bit_inspection", "registration_renewal",
   "hydro_test", "extinguisher_annual"]);
 // BNSF managers = app admins until each login carries its company / region (build step 3)
-const isManager = () => !!window.isAdmin && window.viewMode === "admin";
+// Manager rights (Paul Hester 2026-12-03): confirm critical fixes and extend due dates.
+// WRI admins in admin view: every asset. A BNSF hazmat manager: the assets of their own region.
+// window.hmName comes only from things an admin controls (HM_LOGINS username, or membership of the
+// "BNSF Hazmat Managers" group + a name match): an ArcGIS full name alone can be self-edited.
+const isManager = x => (!!window.isAdmin && window.viewMode === "admin")
+  || (!!window.hmName && !!x && x.attrs.hazmat_manager === window.hmName);
 const fixBy = i => (i.reported_date || 0) + (ISSUE_FIX_DAYS[i.issue_severity] || 90) * 86400000;
 const meName = () => String(window.__userName || $("who").textContent || "").slice(0, 64);
 // one deploy-ready verdict per asset (persona 3): an open critical problem
@@ -1059,6 +1064,7 @@ async function boot(force){
     window.__offline = true;
     cred = {userId: localStorage.getItem("ar_user") || "offline"};
     window.isAdmin = localStorage.getItem("ar_admin") === "1";
+    window.hmName = localStorage.getItem("ar_hm") || null;
     window.__userName = localStorage.getItem("ar_fullname") || cred.userId;
     $("who").textContent = cred.userId + " · offline";
     $("loadMsg").textContent = "No signal — opening what's saved on this phone…";
@@ -1074,10 +1080,13 @@ async function boot(force){
     const self = await (await fetch(`${PORTAL}/sharing/rest/community/self?f=json&token=${cred.token}`)).json();
     window.isAdmin = !!self && (self.role === "org_admin" || ADMIN_USERS.includes(self.username));
     window.__userName = (self && self.fullName) || cred.userId;   // inspector-name autofill
+    window.hmName = resolveHm(self);
   } catch(e){ console.warn("admin check failed", e); }
   if (window.isAdmin) $("who").textContent = cred.userId + " · admin";
+  else if (window.hmName) $("who").textContent = cred.userId + " · manager";
   try { localStorage.setItem("ar_user", cred.userId); localStorage.setItem("ar_admin", window.isAdmin ? "1" : "0");
-        localStorage.setItem("ar_fullname", window.__userName || cred.userId); } catch(e){}
+        localStorage.setItem("ar_fullname", window.__userName || cred.userId);
+        if (window.hmName) localStorage.setItem("ar_hm", window.hmName); else localStorage.removeItem("ar_hm"); } catch(e){}
   }
   $("loadMsg").textContent = "Loading fleet…";
   setTimeout(refreshDrafts, 2500);   // after the list renders
@@ -1232,9 +1241,19 @@ async function boot(force){
 // every other region is one tap away under "Region (all)". Matched on the ArcGIS full name against
 // the manager names on the assets; HM_LOGINS maps a username when the names differ. Choosing
 // "Region (all)" is remembered on this device; picking their own region again clears that.
-const HM_LOGINS = {};   // "arcgis username": "Manager Name"
+const HM_LOGINS = {};   // "arcgis username": "Manager Name" (lower-case username)
+const HM_GROUP = "BNSF Hazmat Managers";   // private AGOL group: members whose name matches a region's manager
 const normName = s => String(s || "").toLowerCase().replace(/[^a-z]/g, "");
+function resolveHm(self){
+  if (!self) return null;
+  const u = String(self.username || "").toLowerCase();
+  if (HM_LOGINS[u]) return HM_LOGINS[u];
+  if (!(self.groups || []).some(g => g && g.title === HM_GROUP)) return null;
+  const n = normName(self.fullName);
+  return Object.keys(REGION_LABEL).find(m => m !== "Test Manager" && normName(m) === n) || null;
+}
 function myManager(){
+  if (window.hmName) return window.hmName;
   const u = String(window.__user || "").toLowerCase();
   if (HM_LOGINS[u]) return HM_LOGINS[u];
   const n = normName(window.__userName);
@@ -1422,7 +1441,7 @@ function select(eid, zoom){
   if (exts.length) $("dClocks").insertAdjacentHTML("beforeend", exts.map(c => `<div class="cd" style="padding:2px 0">
     &#9201; <b>${tlabel(c.sched_type)}${c._via ? " — " + esc(c._via) : ""}</b> extended to ${fmtDate(c.due_date)}
     (was ${fmtDate(c.ext_original_due)}) by ${esc(c.ext_by || "?")}: ${esc(c.ext_reason)}</div>`).join(""));
-  if (isManager() && x.clocks.some(c => !REGULATORY_CLOCKS.has(c.sched_type)))
+  if (isManager(x) && x.clocks.some(c => !REGULATORY_CLOCKS.has(c.sched_type)))
     $("dClocks").insertAdjacentHTML("beforeend", `<div class="cd" style="padding:4px 0"><a href="#" id="dExtGo"
       style="color:var(--accent);font-weight:600">Extend a due date…</a></div><div id="dExtBox"></div>`);
   if ($("dExtGo")) $("dExtGo").onclick = ev => { ev.preventDefault(); openExtendForm(x); };
@@ -4873,7 +4892,7 @@ async function loadBring(x){
                   : ` · fix by ${fmtDate(by)}`; };
     const signed = i => i.issue_severity === "critical" && i.rts_signoff_date;
     const btnFor = i => signed(i)
-      ? (isManager() ? `<button class="btn red issConfirm" data-oid="${i.OBJECTID}" style="margin-top:4px">Confirm fixed</button>
+      ? (isManager(x) ? `<button class="btn red issConfirm" data-oid="${i.OBJECTID}" style="margin-top:4px">Confirm fixed</button>
           <button class="btn gray issNotFixed" data-oid="${i.OBJECTID}" style="margin-top:4px">Not fixed</button>`
                      : `<div style="margin-top:4px;color:var(--warn)">Waiting for a BNSF manager</div>`)
       : `<button class="btn gray issResolve" data-oid="${i.OBJECTID}" style="margin-top:4px">${
@@ -6178,8 +6197,9 @@ applyTheme(document.documentElement.dataset.theme || "dark");
 // Inspector: contractor's own fleet (WRI for the beta), no Stats, no admin
 // editors. Admins default to the full view and can flip live for demos.
 window.viewMode = "inspector";
+// Manager view (hazmat managers who aren't admins): the whole fleet and Stats, no admin editors.
 function applyViewMode(m){
-  window.viewMode = window.isAdmin ? m : "inspector";   // only admins can elevate
+  window.viewMode = window.isAdmin ? m : (window.hmName ? "manager" : "inspector");   // only admins can switch
   localStorage.setItem("ar_view", window.viewMode);
   document.body.classList.toggle("inspector", window.viewMode === "inspector");
   const rt = $("roleToggle");
