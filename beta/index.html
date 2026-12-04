@@ -1047,7 +1047,7 @@ pointLayersAt(SVC_MAIN);
 const myCo = () => (window.contractor && window.contractor.name) || "WRI";
 async function resolveContractor(self, token){
   if (!self || window.isAdmin || window.hmName) return null;
-  const g = (self.groups || []).find(x => x && /^BNSF Contractor - /.test(x.title || ""));
+  const g = (self.groups || []).find(x => x && /^BNSF Contractor - /.test(x.title || "") && x.owner !== self.username);
   if (!g) return null;
   const name = g.title.replace(/^BNSF Contractor - /, "").trim();
   const r = await (await fetch(`${PORTAL}/sharing/rest/content/groups/${g.id}?f=json&num=100&token=${token}`)).json();
