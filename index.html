@@ -582,7 +582,7 @@ let outJobs = [];
 // contractor login showed an ArcGIS view doesn't stop an update outside its filter, so contractor
 // views are read-only and every contractor save goes to this endpoint, which checks the record is
 // theirs and saves it. Staff, managers and admins keep editing the service directly.
-const WRITE_CHECK_URL = window.__writeCheckUrl || "";   // tests may set __writeCheckUrl; the Apps Script web app's /exec URL (set once it's deployed)
+const WRITE_CHECK_URL = window.__writeCheckUrl || "https://script.google.com/macros/s/AKfycbwVu3Hj2u-OnMWWAcKuLQrYhPrrjOCbNxWINzJ2xh0H_9ybvijigE1qAVvu3WqP730B/exec";   // write-proxy/ web app (@1); tests may override
 async function writeCheck(payload){
   if (!WRITE_CHECK_URL) throw new Error("Saving from contractor logins isn't switched on yet: contact WRI");
   let token = null;
